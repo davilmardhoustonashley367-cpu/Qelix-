@@ -1,0 +1,144 @@
+name: Build APK
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/apk.yml']
+permissions:
+  contents: write
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Create Android project
+        run: |
+          mkdir -p android/app/src/main/java/com/qelix/app android/app/src/main/res/drawable
+          python3 - <<'PY'
+          import json, base64, shutil
+          src = json.load(open('manifest.json', encoding='utf-8'))['icons'][0]['src']
+          out = 'android/app/src/main/res/drawable/icon.png'
+          if src.startswith('data:'):
+              open(out, 'wb').write(base64.b64decode(src.split(',', 1)[1]))
+          else:
+              shutil.copy(src, out)
+          PY
+          cat > android/settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > android/app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.qelix.app'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.qelix.app'
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+          }
+          EOF
+          cat > android/app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.CAMERA"/>
+              <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+              <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS"/>
+              <uses-feature android:name="android.hardware.camera" android:required="false"/>
+              <application android:label="Qelix" android:icon="@drawable/icon"
+                  android:theme="@android:style/Theme.Black.NoTitleBar">
+                  <activity android:name=".MainActivity" android:exported="true"
+                      android:windowSoftInputMode="adjustResize"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+          cat > android/app/src/main/java/com/qelix/app/MainActivity.java <<'EOF'
+          package com.qelix.app;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.webkit.*;
+
+          public class MainActivity extends Activity {
+              static final String HOST = "davilmardhoustonashley367-cpu.github.io";
+              WebView web;
+              ValueCallback<Uri[]> files;
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  requestPermissions(new String[]{Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO}, 1);
+                  web = new WebView(this);
+                  WebSettings s = web.getSettings();
+                  s.setJavaScriptEnabled(true);
+                  s.setDomStorageEnabled(true);
+                  s.setMediaPlaybackRequiresUserGesture(false);
+                  web.setWebViewClient(new WebViewClient() {
+                      @Override
+                      public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
+                          if (HOST.equals(r.getUrl().getHost())) return false;
+                          try { startActivity(new Intent(Intent.ACTION_VIEW, r.getUrl())); } catch (Exception e) {}
+                          return true;
+                      }
+                  });
+                  web.setWebChromeClient(new WebChromeClient() {
+                      @Override
+                      public void onPermissionRequest(PermissionRequest r) {
+                          if (HOST.equals(r.getOrigin().getHost())) r.grant(r.getResources());
+                          else r.deny();
+                      }
+                      @Override
+                      public boolean onShowFileChooser(WebView v, ValueCallback<Uri[]> cb, FileChooserParams p) {
+                          if (files != null) files.onReceiveValue(null);
+                          files = cb;
+                          try { startActivityForResult(p.createIntent(), 2); }
+                          catch (Exception e) { files = null; return false; }
+                          return true;
+                      }
+                  });
+                  setContentView(web);
+                  web.loadUrl("https://" + HOST + "/Qelix-/");
+              }
+
+              @Override
+              protected void onActivityResult(int code, int result, Intent data) {
+                  if (code == 2 && files != null) {
+                      files.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(result, data));
+                      files = null;
+                  }
+              }
+
+              @Override
+              public void onBackPressed() {
+                  if (web.canGoBack()) web.goBack();
+                  else super.onBackPressed();
+              }
+          }
+          EOF
+      - name: Build
+        run: gradle -p android assembleDebug
+      - name: Publish APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp android/app/build/outputs/apk/debug/app-debug.apk Qelix.apk
+          gh release create "v${{ github.run_number }}" Qelix.apk --title "Qelix v${{ github.run_number }}" --notes "APK" --target "${{ github.sha }}"
